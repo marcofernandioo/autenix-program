@@ -1,146 +1,156 @@
 use anchor_lang::prelude::*;
+use anchor_lang::solana_program::{program::invoke_signed, instruction::{Instruction, AccountMeta}};
 use anchor_spl::associated_token::AssociatedToken;
-use anchor_spl::{
-    token_interface::{
-        self, Mint, MintTo, TokenAccount, TokenInterface, TransferChecked, default_account_state_initialize, default_account_state_update, DefaultAccountStateInitialize, DefaultAccountStateUpdate, Token2022
-    },
-    token_2022:: {
-        initialize_mint2,
-        spl_token_2022::{extension::ExtensionType, pod::PodMint, state::AccountState},
-        InitializeMint2
-    }
-};
+use anchor_spl::token_2022::{self, Token2022};
+use anchor_spl::token_interface::{Mint as MintInterface, TokenAccount, MintTo};
 
-declare_id!("6qNqxkRF791FXFeQwqYQLEzAbGiqDULC5SSHVsfRoG89");
+declare_id!("9nRBFmz9bwsdQbBBcrdEdYipiGq2PZukRx41GEYauUVK"); // Replace with: anchor keys list
 
 #[program]
-pub mod anchor {
-
+pub mod notary {
     use super::*;
 
-    pub fn create_token(_ctx: Context<CreateToken>, _token_name: String) -> Result<()> {
-        msg!("Create Token");
-        Ok(())
-    }
-    pub fn create_token_account(_ctx: Context<CreateTokenAccount>) -> Result<()> {
-        msg!("Create Token Account");
-        Ok(())
-    }
-    pub fn create_associated_token_account(
-        _ctx: Context<CreateAssociatedTokenAccount>,
+    pub fn notarize(
+        ctx: Context<Notarize>,
+        docname: String,
+        version: u32,
+        checksum: [u8; 32],
     ) -> Result<()> {
-        msg!("Create Associated Token Account");
-        Ok(())
-    }
-    pub fn transfer_token(ctx: Context<TransferToken>, amount: u64) -> Result<()> {
-        let cpi_accounts = TransferChecked {
-            from: ctx.accounts.from.to_account_info().clone(),
-            mint: ctx.accounts.mint.to_account_info().clone(),
-            to: ctx.accounts.to_ata.to_account_info().clone(),
-            authority: ctx.accounts.signer.to_account_info(),
+        require!(!docname.is_empty(), NotaryError::EmptyDocName);
+        require!(checksum.len() == 32, NotaryError::InvalidChecksum);
+
+        let timestamp = Clock::get()?.unix_timestamp;
+        
+        // Convert checksum to hex
+        let checksum_hex = checksum
+            .iter()
+            .map(|b| format!("{:02x}", b))
+            .collect::<String>();
+
+        // Build metadata JSON URI
+        let json_uri = format!(
+            "data:application/json,{{\"docname\":\"{}\",\"version\":{},\"checksum\":\"{}\",\"author\":\"{}\",\"timestamp\":{}}}",
+            docname,
+            version,
+            checksum_hex,
+            ctx.accounts.author.key(),
+            timestamp
+        );
+
+        // Initialize metadata using manual instruction building
+        // spl-token-2022 metadata instruction discriminator: [0] = Initialize
+        let mut data = vec![0u8]; // Initialize instruction discriminator
+        
+        // Encode name length + name
+        let name_bytes = docname.as_bytes();
+        data.extend_from_slice(&(name_bytes.len() as u32).to_le_bytes());
+        data.extend_from_slice(name_bytes);
+        
+        // Encode symbol length + symbol
+        let symbol = "PROOF";
+        let symbol_bytes = symbol.as_bytes();
+        data.extend_from_slice(&(symbol_bytes.len() as u32).to_le_bytes());
+        data.extend_from_slice(symbol_bytes);
+        
+        // Encode URI length + URI
+        let uri_bytes = json_uri.as_bytes();
+        data.extend_from_slice(&(uri_bytes.len() as u32).to_le_bytes());
+        data.extend_from_slice(uri_bytes);
+
+        let metadata_ix = Instruction {
+            program_id: ctx.accounts.token_program.key(),
+            accounts: vec![
+                AccountMeta::new(ctx.accounts.mint.key(), false),
+                AccountMeta::new_readonly(ctx.accounts.author.key(), true),
+                AccountMeta::new_readonly(ctx.accounts.mint.key(), false),
+            ],
+            data,
         };
-        let cpi_program = ctx.accounts.token_program.to_account_info();
-        let cpi_context = CpiContext::new(cpi_program, cpi_accounts);
-        token_interface::transfer_checked(cpi_context, amount, ctx.accounts.mint.decimals)?;
-        msg!("Transfer Token");
-        Ok(())
-    }
-    pub fn mint_token(ctx: Context<MintToken>, amount: u64) -> Result<()> {
+
+        invoke_signed(
+            &metadata_ix,
+            &[
+                ctx.accounts.mint.to_account_info(),
+                ctx.accounts.author.to_account_info(),
+                ctx.accounts.system_program.to_account_info(),
+            ],
+            &[],
+        )
+        .map_err(|_| NotaryError::MetadataInitFailed)?;
+
+        // Mint 1 token to author's ATA
         let cpi_accounts = MintTo {
-            mint: ctx.accounts.mint.to_account_info().clone(),
-            to: ctx.accounts.receiver.to_account_info().clone(),
-            authority: ctx.accounts.signer.to_account_info(),
+            mint: ctx.accounts.mint.to_account_info(),
+            to: ctx.accounts.token_account.to_account_info(),
+            authority: ctx.accounts.author.to_account_info(),
         };
-        let cpi_program = ctx.accounts.token_program.to_account_info();
-        let cpi_context = CpiContext::new(cpi_program, cpi_accounts);
-        token_interface::mint_to(cpi_context, amount)?;
-        msg!("Mint Token");
+        let cpi_ctx = CpiContext::new(
+            ctx.accounts.token_program.to_account_info(),
+            cpi_accounts,
+        );
+        token_2022::mint_to(cpi_ctx, 1)?;
+
+        // Emit event for indexing
+        emit!(NotarizedEvent {
+            author: ctx.accounts.author.key(),
+            mint: ctx.accounts.mint.key(),
+            docname,
+            version,
+            checksum,
+            timestamp,
+        });
+
         Ok(())
     }
 }
 
 #[derive(Accounts)]
-#[instruction(token_name: String)]
-pub struct CreateToken<'info> {
+#[instruction(docname: String, version: u32, checksum: [u8; 32])]
+pub struct Notarize<'info> {
     #[account(mut)]
-    pub signer: Signer<'info>,
-    #[account(
-        init,
-        payer = signer,
-        mint::decimals = 6,
-        mint::authority = signer.key(),
-        seeds = [b"token-2022-token", signer.key().as_ref(), token_name.as_bytes()],
-        bump,
-    )]
-    pub mint: InterfaceAccount<'info, Mint>,
-    pub system_program: Program<'info, System>,
-    pub token_program: Interface<'info, TokenInterface>,
-}
+    pub author: Signer<'info>,
 
-#[derive(Accounts)]
-pub struct CreateTokenAccount<'info> {
-    #[account(mut)]
-    pub signer: Signer<'info>,
-    pub mint: InterfaceAccount<'info, Mint>,
     #[account(
         init,
-        token::mint = mint,
-        token::authority = signer,
-        payer = signer,
-        seeds = [b"token-2022-token-account", signer.key().as_ref(), mint.key().as_ref()],
-        bump,
+        payer = author,
+        mint::decimals = 0,
+        mint::authority = author,
+        mint::token_program = token_program,
+        extensions::metadata_pointer::authority = author,
+        extensions::metadata_pointer::metadata_address = mint,
+    )]
+    pub mint: InterfaceAccount<'info, MintInterface>,
+
+    #[account(
+        init,
+        payer = author,
+        associated_token::mint = mint,
+        associated_token::authority = author,
+        associated_token::token_program = token_program,
     )]
     pub token_account: InterfaceAccount<'info, TokenAccount>,
-    pub system_program: Program<'info, System>,
-    pub token_program: Interface<'info, TokenInterface>,
-}
 
-#[derive(Accounts)]
-pub struct CreateAssociatedTokenAccount<'info> {
-    #[account(mut)]
-    pub signer: Signer<'info>,
-    pub mint: InterfaceAccount<'info, Mint>,
-    #[account(
-        init,
-        associated_token::mint = mint,
-        payer = signer,
-        associated_token::authority = signer,
-    )]
-    pub token_account: InterfaceAccount<'info, TokenAccount>,
-    pub system_program: Program<'info, System>,
-    pub token_program: Interface<'info, TokenInterface>,
+    pub token_program: Program<'info, Token2022>,
     pub associated_token_program: Program<'info, AssociatedToken>,
-}
-
-#[derive(Accounts)]
-
-pub struct TransferToken<'info> {
-    #[account(mut)]
-    pub signer: Signer<'info>,
-    #[account(mut)]
-    pub from: InterfaceAccount<'info, TokenAccount>,
-    pub to: SystemAccount<'info>,
-    #[account(
-        init,
-        associated_token::mint = mint,
-        payer = signer,
-        associated_token::authority = to
-    )]
-    pub to_ata: InterfaceAccount<'info, TokenAccount>,
-    #[account(mut)]
-    pub mint: InterfaceAccount<'info, Mint>,
-    pub token_program: Interface<'info, TokenInterface>,
     pub system_program: Program<'info, System>,
-    pub associated_token_program: Program<'info, AssociatedToken>,
 }
 
-#[derive(Accounts)]
-pub struct MintToken<'info> {
-    #[account(mut)]
-    pub signer: Signer<'info>,
-    #[account(mut)]
-    pub mint: InterfaceAccount<'info, Mint>,
-    #[account(mut)]
-    pub receiver: InterfaceAccount<'info, TokenAccount>,
-    pub token_program: Interface<'info, TokenInterface>,
+#[event]
+pub struct NotarizedEvent {
+    pub author: Pubkey,
+    pub mint: Pubkey,
+    pub docname: String,
+    pub version: u32,
+    pub checksum: [u8; 32],
+    pub timestamp: i64,
+}
+
+#[error_code]
+pub enum NotaryError {
+    #[msg("Document name cannot be empty")]
+    EmptyDocName,
+    #[msg("Checksum must be 32 bytes")]
+    InvalidChecksum,
+    #[msg("Failed to initialize metadata")]
+    MetadataInitFailed,
 }

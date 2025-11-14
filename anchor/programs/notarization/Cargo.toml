@@ -22,6 +22,8 @@ custom-panic = []
 [dependencies]
 anchor-spl = "0.32.1"
 anchor-lang = { version = "0.32.1", features= ["init-if-needed"]}
+hex = "0.4.3"
+spl-token-metadata-interface = "0.8.0"
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("solana"))'] }

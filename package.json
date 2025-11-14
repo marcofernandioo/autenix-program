@@ -21,7 +21,10 @@
 	"license": "MIT",
 	"devDependencies": {
 		"@biomejs/biome": "1.8.1",
-		"@types/node": "^20.9.0",
+		"@types/chai": "^5.2.3",
+		"@types/jest": "^30.0.0",
+		"@types/mocha": "^10.0.10",
+		"@types/node": "^20.19.25",
 		"husky": "^9.0.11",
 		"picocolors": "^1.0.0",
 		"ts-node": "^10.9.1",
@@ -29,9 +32,12 @@
 	},
 	"dependencies": {
 		"@coral-xyz/anchor": "^0.32.1",
+		"@solana/spl-token": "^0.4.14",
 		"@solana/web3.js": "^1.95.2",
 		"anchor-bankrun": "^0.4.0",
-		"chai": "^5.1.1",
+		"chai": "^5.3.3",
+		"crypto": "^1.0.1",
+		"js-sha256": "^0.11.1",
 		"solana-bankrun": "^0.3.0"
 	}
 }

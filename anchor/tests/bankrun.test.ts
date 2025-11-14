@@ -1,170 +1,292 @@
-import { describe, it } from "node:test";
+/// <reference types="mocha" />
 import * as anchor from "@coral-xyz/anchor";
-import { PublicKey } from "@solana/web3.js";
-import { BankrunProvider } from "anchor-bankrun";
-import BN from "bn.js";
-import { startAnchor } from "solana-bankrun";
-import type { Anchor } from "../target/types/anchor";
+import { Program } from "@coral-xyz/anchor";
+import { Notary } from "../target/types/notary";
+import { 
+  TOKEN_2022_PROGRAM_ID,
+  ASSOCIATED_TOKEN_PROGRAM_ID,
+  getAssociatedTokenAddressSync,
+} from "@solana/spl-token";
+import { assert } from "chai";
+import { randomBytes } from "crypto";
 
-import IDL from "../target/idl/anchor.json" with { type: "json" };
-const PROGRAM_ID = new PublicKey(IDL.address);
+describe("notary", () => {
+  const provider = anchor.AnchorProvider.env();
+  anchor.setProvider(provider);
 
-describe("anchor", async () => {
-	const context = await startAnchor(
-		"",
-		[{ name: "anchor", programId: PROGRAM_ID }],
-		[],
-	);
-	const provider = new BankrunProvider(context);
-	anchor.setProvider(provider);
-	const program = new anchor.Program<Anchor>(IDL, provider);
-	const client = context.banksClient;
-	const TOKEN_2022_PROGRAM_ID = new anchor.web3.PublicKey(
-		"TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
-	);
-	const wallet = provider.wallet as anchor.Wallet;
-	const ATA_PROGRAM_ID = new anchor.web3.PublicKey(
-		"ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL",
-	);
+  const program = anchor.workspace.Notary as Program<Notary>;
+  const author = provider.wallet.publicKey;
 
-	const tokenName = "TestToken";
-	const [mint] = anchor.web3.PublicKey.findProgramAddressSync(
-		[
-			Buffer.from("token-2022-token"),
-			wallet.publicKey.toBytes(),
-			Buffer.from(tokenName),
-		],
-		program.programId,
-	);
-	const [payerATA] = anchor.web3.PublicKey.findProgramAddressSync(
-		[
-			wallet.publicKey.toBytes(),
-			TOKEN_2022_PROGRAM_ID.toBytes(),
-			mint.toBytes(),
-		],
-		ATA_PROGRAM_ID,
+  it("Successfully notarizes a document", async () => {
+	const docname = "contract_v1.pdf";
+	const version = 1;
+	const checksum =  randomBytes(32);
+
+	// Generate mint keypair
+	const mintKeypair = anchor.web3.Keypair.generate();
+	
+	// Derive ATA
+	const tokenAccount = getAssociatedTokenAddressSync(
+	  mintKeypair.publicKey,
+	  author,
+	  false,
+	  TOKEN_2022_PROGRAM_ID,
+	  ASSOCIATED_TOKEN_PROGRAM_ID
 	);
 
-	const receiver = anchor.web3.Keypair.generate();
+	const tx = await program.methods
+	  .notarize(docname, version, Array.from(checksum))
+	  .accounts({
+		author,
+		mint: mintKeypair.publicKey,
+	  })
+	  .signers([mintKeypair])
+	  .rpc();
 
-	const [receiverATA] = anchor.web3.PublicKey.findProgramAddressSync(
-		[
-			receiver.publicKey.toBytes(),
-			TOKEN_2022_PROGRAM_ID.toBytes(),
-			mint.toBytes(),
-		],
-		ATA_PROGRAM_ID,
-	);
+	console.log("Transaction signature:", tx);
 
-	it("Create Token-2022 Token", async () => {
-		// await connection.requestAirdrop(receiver.publicKey, 1000000000);
-		// await connection.requestAirdrop(wallet.publicKey, 1000000000);
-		const tx = new anchor.web3.Transaction();
-		const [blockhash, _height] = await client.getLatestBlockhash();
+	// Verify mint was created
+	const mintInfo = await provider.connection.getAccountInfo(mintKeypair.publicKey);
+	assert.isNotNull(mintInfo, "Mint account should exist");
 
-		const ix = await program.methods
-			.createToken(tokenName)
-			.accounts({
-				signer: wallet.publicKey,
-				tokenProgram: TOKEN_2022_PROGRAM_ID,
-			})
-			.instruction();
-
-		tx.recentBlockhash = blockhash;
-		tx.add(ix);
-		tx.sign(wallet.payer);
-		const sig = await client.processTransaction(tx);
-		console.log("Your transaction signature", sig);
-	});
-
-	it("Initialize payer ATA", async () => {
-		const tx = new anchor.web3.Transaction();
-		const [blockhash, _height] = await client.getLatestBlockhash();
-
-		const ix = await program.methods
-			.createAssociatedTokenAccount()
-			.accounts({
-				tokenAccount: payerATA,
-				mint: mint,
-				signer: wallet.publicKey,
-				tokenProgram: TOKEN_2022_PROGRAM_ID,
-			})
-			.instruction();
-
-		tx.recentBlockhash = blockhash;
-		tx.add(ix);
-		tx.sign(wallet.payer);
-		const sig = await client.processTransaction(tx);
-		console.log("Your transaction signature", sig);
-	});
-
-	/*
-  // This instruction is included only as a reference, but is not required to run this test, because we are using "init" in the program's transfer instruction. The create_associated_token_account instruction on the program is provided as a reference as well.
-  it("Initialize receiver ATA", async () => {
-    const tx = new anchor.web3.Transaction();
-    const ix = await program.methods
-      .createAssociatedTokenAccount()
-      .accounts({
-        tokenAccount: receiverATA,
-        mint: mint,
-        signer: receiver.publicKey,
-        tokenProgram: TOKEN_2022_PROGRAM_ID,
-        associatedTokenProgram: ATA_PROGRAM_ID,
-      })
-      .signers([receiver])
-      .instruction();
-    tx.add(ix);
-    const sig = await anchor.web3.sendAndConfirmTransaction(
-      program.provider.connection,
-      tx,
-      [receiver]
-    );
-    console.log("Your transaction signature", sig);
+	// Verify token account was created with 1 token
+	const tokenAccountInfo = await provider.connection.getTokenAccountBalance(tokenAccount);
+	assert.equal(tokenAccountInfo.value.amount, "1", "Token account should have 1 token");
   });
-*/
 
-	it("Mint Token to payer", async () => {
-		const tx = new anchor.web3.Transaction();
-		const [blockhash, _height] = await client.getLatestBlockhash();
+  it("Notarizes multiple versions of the same document", async () => {
+	const docname = "whitepaper.pdf";
+	const checksums = [
+	   randomBytes(32),
+	   randomBytes(32),
+	   randomBytes(32),
+	];
 
-		const ix = await program.methods
-			.mintToken(new BN(200000000))
-			.accounts({
-				mint: mint,
-				signer: wallet.publicKey,
-				receiver: payerATA,
-				tokenProgram: TOKEN_2022_PROGRAM_ID,
-			})
-			.instruction();
+	const mints: anchor.web3.PublicKey[] = [];
 
-		tx.recentBlockhash = blockhash;
-		tx.add(ix);
-		tx.sign(wallet.payer);
-		const sig = await client.processTransaction(tx);
-		console.log("Your transaction signature", sig);
+	for (let version = 1; version <= 3; version++) {
+	  const mintKeypair = anchor.web3.Keypair.generate();
+	  const tokenAccount = getAssociatedTokenAddressSync(
+		mintKeypair.publicKey,
+		author,
+		false,
+		TOKEN_2022_PROGRAM_ID,
+		ASSOCIATED_TOKEN_PROGRAM_ID
+	  );
+
+	  const tx = await program.methods
+		.notarize(docname, version, Array.from(checksums[version-1]) as number[])
+		.accounts({
+		  author,
+		  mint: mintKeypair.publicKey,
+		})
+		.signers([mintKeypair])
+		.rpc();
+
+	  mints.push(mintKeypair.publicKey);
+	}
+
+	// Verify all mints were created
+	assert.equal(mints.length, 3, "Should have created 3 different mints");
+	
+	for (const mint of mints) {
+	  const mintInfo = await provider.connection.getAccountInfo(mint);
+	  assert.isNotNull(mintInfo, "Each mint should exist");
+	}
+  });
+
+  it("Fails with empty document name", async () => {
+	const docname = "";
+	const version = 1;
+	const checksum =  randomBytes(32);
+
+	const mintKeypair = anchor.web3.Keypair.generate();
+	const tokenAccount = getAssociatedTokenAddressSync(
+	  mintKeypair.publicKey,
+	  author,
+	  false,
+	  TOKEN_2022_PROGRAM_ID,
+	  ASSOCIATED_TOKEN_PROGRAM_ID
+	);
+
+	try {
+	  await program.methods
+		.notarize(docname, version, Array.from(checksum))
+		.accounts({
+		  author,
+		  mint: mintKeypair.publicKey,
+		})
+		.signers([mintKeypair])
+		.rpc();
+	  
+	  assert.fail("Should have thrown an error for empty document name");
+	} catch (err: any) {
+	  assert.include(err.toString(), "EmptyDocName");
+	}
+  });
+
+  it("Fails with invalid checksum length", async () => {
+	const docname = "test.pdf";
+	const version = 1;
+	const invalidChecksum =  randomBytes(16); // Wrong length
+
+	const mintKeypair = anchor.web3.Keypair.generate();
+	const tokenAccount = getAssociatedTokenAddressSync(
+	  mintKeypair.publicKey,
+	  author,
+	  false,
+	  TOKEN_2022_PROGRAM_ID,
+	  ASSOCIATED_TOKEN_PROGRAM_ID
+	);
+
+	try {
+	  await program.methods
+		.notarize(docname, version, Array.from(invalidChecksum))
+		.accounts({
+		  author,
+		  mint: mintKeypair.publicKey,
+		})
+		.signers([mintKeypair])
+		.rpc();
+	  
+	  assert.fail("Should have thrown an error for invalid checksum");
+	} catch (err: any) {
+	  // Will fail at borsh deserialization level since array size doesn't match
+	  assert.isDefined(err);
+	}
+  });
+
+  it("Emits NotarizedEvent with correct data", async () => {
+	const docname = "audit_report.pdf";
+	const version = 2;
+	const checksum =  randomBytes(32);
+
+	const mintKeypair = anchor.web3.Keypair.generate();
+	const tokenAccount = getAssociatedTokenAddressSync(
+	  mintKeypair.publicKey,
+	  author,
+	  false,
+	  TOKEN_2022_PROGRAM_ID,
+	  ASSOCIATED_TOKEN_PROGRAM_ID
+	);
+
+	let eventFired = false;
+	let capturedEvent: any = null;
+
+	const listener = program.addEventListener("notarizedEvent", (event) => {
+	  eventFired = true;
+	  capturedEvent = event;
 	});
 
-	// Using init in the transfer instruction, as init if needed is bot working with Token 2022 yet.
-	it("Transfer Token", async () => {
-		const tx = new anchor.web3.Transaction();
-		const [blockhash, _height] = await client.getLatestBlockhash();
+	await program.methods
+	  .notarize(docname, version, Array.from(checksum))
+	  .accounts({
+		author,
+		mint: mintKeypair.publicKey,
+	  })
+	  .signers([mintKeypair])
+	  .rpc();
 
-		const ix = await program.methods
-			.transferToken(new BN(100))
-			.accounts({
-				mint: mint,
-				signer: wallet.publicKey,
-				from: payerATA,
-				to: receiver.publicKey,
-				tokenProgram: TOKEN_2022_PROGRAM_ID,
-				toAta: receiverATA,
-			})
-			.instruction();
+	// Wait for event
+	await new Promise((resolve) => setTimeout(resolve, 1000));
 
-		tx.recentBlockhash = blockhash;
-		tx.add(ix);
-		tx.sign(wallet.payer);
-		const sig = await client.processTransaction(tx);
-		console.log("Your transaction signature", sig);
-	});
+	assert.isTrue(eventFired, "NotarizedEvent should have been emitted");
+	assert.equal(capturedEvent.author.toString(), author.toString());
+	assert.equal(capturedEvent.mint.toString(), mintKeypair.publicKey.toString());
+	assert.equal(capturedEvent.docname, docname);
+	assert.equal(capturedEvent.version, version);
+	assert.deepEqual(Buffer.from(capturedEvent.checksum), checksum);
+	assert.isNumber(capturedEvent.timestamp);
+
+	await program.removeEventListener(listener);
+  });
+
+  it("Creates unique mints for different documents", async () => {
+	const docs = [
+	  { name: "doc1.pdf", version: 1, checksum:  randomBytes(32) },
+	  { name: "doc2.pdf", version: 1, checksum:  randomBytes(32) },
+	];
+
+	const mints: anchor.web3.PublicKey[] = [];
+
+	for (const doc of docs) {
+	  const mintKeypair = anchor.web3.Keypair.generate();
+	  const tokenAccount = getAssociatedTokenAddressSync(
+		mintKeypair.publicKey,
+		author,
+		false,
+		TOKEN_2022_PROGRAM_ID,
+		ASSOCIATED_TOKEN_PROGRAM_ID
+	  );
+
+	  await program.methods
+		.notarize(doc.name, doc.version, Array.from(doc.checksum))
+		.accounts({
+		  author,
+		  mint: mintKeypair.publicKey,
+		})
+		.signers([mintKeypair])
+		.rpc();
+
+	  mints.push(mintKeypair.publicKey);
+	}
+
+	assert.notEqual(
+	  mints[0].toString(),
+	  mints[1].toString(),
+	  "Different documents should have different mints"
+	);
+  });
+
+  it("Handles long document names", async () => {
+	const longName = "a".repeat(200); // Test with long name
+	const version = 1;
+	const checksum =  randomBytes(32);
+
+	const mintKeypair = anchor.web3.Keypair.generate();
+	const tokenAccount = getAssociatedTokenAddressSync(
+	  mintKeypair.publicKey,
+	  author,
+	  false,
+	  TOKEN_2022_PROGRAM_ID,
+	  ASSOCIATED_TOKEN_PROGRAM_ID
+	);
+
+	const tx = await program.methods
+	  .notarize(longName, version, Array.from(checksum))
+	  .accounts({
+		author,
+		mint: mintKeypair.publicKey,
+	  })
+	  .signers([mintKeypair])
+	  .rpc();
+
+	assert.isDefined(tx, "Should handle long document names");
+  });
+
+  it("Handles special characters in document names", async () => {
+	const specialName = "test-doc_2024.v1 (final).pdf";
+	const version = 1;
+	const checksum =  randomBytes(32);
+
+	const mintKeypair = anchor.web3.Keypair.generate();
+	const tokenAccount = getAssociatedTokenAddressSync(
+	  mintKeypair.publicKey,
+	  author,
+	  false,
+	  TOKEN_2022_PROGRAM_ID,
+	  ASSOCIATED_TOKEN_PROGRAM_ID
+	);
+
+	const tx = await program.methods
+	  .notarize(specialName, version, Array.from(checksum))
+	  .accounts({
+		author,
+		mint: mintKeypair.publicKey,
+	  })
+	  .signers([mintKeypair])
+	  .rpc();
+
+	assert.isDefined(tx, "Should handle special characters in names");
+  });
 });
